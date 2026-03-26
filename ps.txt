@@ -1,0 +1,790 @@
+# =============================================================================
+# ─── ФУНКЦИЯ: Авто-присоединение к ZeroTier сети ───────────────────────────────
+function Join-ZeroTierNetwork {
+    param(
+        [string]$NetworkID
+    )
+
+    if (-not $NetworkID -or $NetworkID.Length -ne 16) {
+        Write-Log "ZT-JOIN" $YELLOW "Пропускаю присоединение — NetworkID не задан или некорректен"
+        return
+    }
+
+    $zerotierCLI = "C:\Program Files (x86)\ZeroTier\One\zerotier-cli.exe"
+    
+    if (-not (Test-Path $zerotierCLI)) {
+        Write-Log "ZT-JOIN" $GRAY "zerotier-cli.exe не найден — пропускаю авто-присоединение"
+        return
+    }
+
+    try {
+        & $zerotierCLI join $NetworkID | Out-Null
+        Write-Log "ZT-JOIN" $GREEN "Запрос присоединения к сети: ${GRAY}$NetworkID${RESET} — отправлен"
+        Start-Sleep -Seconds 1
+        
+        # Проверяем статус присоединения
+        $status = & $zerotierCLI listnetworks 2>$null | Select-String $NetworkID
+        if ($status) {
+            Write-Log "ZT-JOIN" $YELLOW "Авторизуйте устройство в ZeroTier Central (https://my.zerotier.com/)"
+        }
+    } catch {
+        Write-Log "ZT-JOIN" $RED "Ошибка при присоединении: $_"
+    }
+}
+
+#  ARCHITECT — Minecraft Forge 1.20.1 Server Control  [HARDCORE MODE]
+#  Удалённое управление через Debian | i7-12700 | 16GB RAM | 480 Мбит
+# =============================================================================
+#  Запуск: правый клик -> "Запустить с помощью PowerShell"
+#  Или из терминала: powershell -ExecutionPolicy Bypass -File mc-forge-server.ps1
+# =============================================================================
+
+#Requires -Version 5.1
+
+# ─── КОНФИГУРАЦИЯ ──────────────────────────────────────────────────────────────
+$SERVER_DIR      = $PSScriptRoot                    # Папка скрипта = папка сервера
+$BACKUP_DIR      = "$SERVER_DIR\backups"            # Папка для ZIP-бэкапов
+$LOG_DIR         = "$SERVER_DIR\logs"               # Папка логов Minecraft
+$JAVA_EXE        = "java"                           # Путь к java (или полный путь)
+$MC_PORT         = 25565                            # Порт сервера
+$RAM_GB          = 10                               # Выделяемая оперативная память в GB
+$FIREWALL_RULE   = "Minecraft Forge Server"         # Имя правила брандмауэра
+$CRED_FILE       = "$SERVER_DIR\SERVER_CREDENTIALS.txt"    # Файл для авторегистрации
+# URL установщика Forge 1.20.1 с официального зеркала Maven
+# Версия 1.20.1-47.3.12 — стабильная на момент написания скрипта
+# При необходимости замените на актуальную: https://files.minecraftforge.net/
+$FORGE_VERSION    = "1.20.1-47.3.12"
+$FORGE_INSTALLER  = "forge-$FORGE_VERSION-installer.jar"
+$FORGE_URL        = "https://maven.minecraftforge.net/net/minecraftforge/forge/$FORGE_VERSION/forge-$FORGE_VERSION-installer.jar"
+
+# Aikar's Flags — полный набор G1GC оптимизаций для TPS при большом числе модов
+$AIKAR_FLAGS = @(
+    "-XX:+UseG1GC",
+    "-XX:+ParallelRefProcEnabled",
+    "-XX:MaxGCPauseMillis=200",
+    "-XX:+UnlockExperimentalVMOptions",
+    "-XX:+DisableExplicitGC",
+    "-XX:+AlwaysPreTouch",
+    "-XX:G1NewSizePercent=30",
+    "-XX:G1MaxNewSizePercent=40",
+    "-XX:G1HeapRegionSize=8M",
+    "-XX:G1ReservePercent=20",
+    "-XX:G1HeapWastePercent=5",
+    "-XX:G1MixedGCCountTarget=4",
+    "-XX:InitiatingHeapOccupancyPercent=15",
+    "-XX:G1MixedGCLiveThresholdPercent=90",
+    "-XX:G1RSetUpdatingPauseTimePercent=5",
+    "-XX:SurvivorRatio=32",
+    "-XX:+PerfDisableSharedMem",
+    "-XX:MaxTenuringThreshold=1",
+    "-Dusing.aikars.flags=https://mcflags.emc.gs",
+    "-Daikars.new.flags=true"
+) -join " "
+# ─── ГЕНЕРАЦИЯ ЛИЧНОСТИ (GHOST REG) ──────────────────────────────────────────
+if (-not (Test-Path $CRED_FILE)) {
+    $chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    $login = -join ((1..8) | ForEach-Object { $chars.ToCharArray() | Get-Random })
+    $pass  = -join ((1..14) | ForEach-Object { $chars.ToCharArray() | Get-Random })
+    
+    $identity = @"
+=====================================================
+   SERVER IDENTITY (AUTO-GENERATED)
+=====================================================
+LOGIN:    $login
+PASSWORD: $pass
+EMAIL:    $($login.ToLower())@1secmail.com
+DATE:     $(Get-Date -Format "yyyy-MM-dd HH:mm")
+=====================================================
+"@
+    Set-Content -Path $CRED_FILE -Value $identity -Encoding UTF8
+}
+# ─── ЦВЕТОВАЯ ПАЛИТРА (ANSI через Write-Host) ──────────────────────────────────
+$ESC    = [char]27
+$RESET  = "$ESC[0m"
+$BOLD   = "$ESC[1m"
+$CYAN   = "$ESC[96m"
+$GREEN  = "$ESC[92m"
+$RED    = "$ESC[91m"
+$YELLOW = "$ESC[93m"
+$BLUE   = "$ESC[94m"
+$PURPLE = "$ESC[95m"
+$WHITE  = "$ESC[97m"
+$GRAY   = "$ESC[90m"
+$ORANGE = "$ESC[33m"
+
+# ─── ФУНКЦИЯ: Включение ANSI в консоли Windows ────────────────────────────────
+function Enable-AnsiConsole {
+    try {
+        $ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+        $kernel32 = Add-Type -MemberDefinition @'
+            [DllImport("kernel32.dll", SetLastError=true)]
+            public static extern bool SetConsoleMode(IntPtr hConsoleHandle, int dwMode);
+            [DllImport("kernel32.dll", SetLastError=true)]
+            public static extern IntPtr GetStdHandle(int nStdHandle);
+            [DllImport("kernel32.dll", SetLastError=true)]
+            public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out int lpMode);
+'@ -Name "Kernel32ANSI" -Namespace "Win32" -PassThru -ErrorAction SilentlyContinue
+        if ($kernel32) {
+            $handle = [Win32.Kernel32ANSI]::GetStdHandle(-11)
+            $mode   = 0
+            [Win32.Kernel32ANSI]::GetConsoleMode($handle, [ref]$mode) | Out-Null
+            [Win32.Kernel32ANSI]::SetConsoleMode($handle, ($mode -bor $ENABLE_VIRTUAL_TERMINAL_PROCESSING)) | Out-Null
+        }
+    } catch { <# PowerShell 7+ включает ANSI по умолчанию #> }
+}
+
+# ─── ФУНКЦИЯ: Проверка и запрос прав Администратора (UAC) ─────────────────────
+function Assert-AdminPrivileges {
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal   = New-Object Security.Principal.WindowsPrincipal($currentUser)
+    $isAdmin     = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+    if (-not $isAdmin) {
+        Write-Host "${YELLOW}[!] Нет прав администратора — перезапуск с RunAs...${RESET}"
+        Start-Sleep -Seconds 1
+        $relaunchArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+        Start-Process powershell -ArgumentList $relaunchArgs -Verb RunAs
+        exit
+    }
+}
+
+# ─── ФУНКЦИЯ: Отрисовка шапки ─────────────────────────────────────────────────
+function Show-Header {
+    Clear-Host
+    Write-Host ""
+    Write-Host "${CYAN}${BOLD}  ╔══════════════════════════════════════════════════════════╗${RESET}"
+    Write-Host "${CYAN}${BOLD}  ║   ${WHITE}[ SYSTEM CONTROL: ARCHITECT FROM DEBIAN ]${CYAN}           ║${RESET}"
+    Write-Host "${CYAN}${BOLD}  ║   ${GRAY}Minecraft Forge 1.20.1  •  i7-12700  •  10GB Heap  ${CYAN}  ║${RESET}"
+    Write-Host "${CYAN}${BOLD}  ╚══════════════════════════════════════════════════════════╝${RESET}"
+    Write-Host ""
+}
+
+# ─── ФУНКЦИЯ: Лог-строка с временной меткой ───────────────────────────────────
+function Write-Log {
+    param(
+        [string]$Tag,
+        [string]$TagColor,
+        [string]$Message
+    )
+    $time = Get-Date -Format "HH:mm:ss"
+    Write-Host "  ${GRAY}[$time]${RESET} ${TagColor}[$Tag]${RESET} $Message"
+}
+
+# ─── ФУНКЦИЯ: Прогресс-бар загрузки файла ─────────────────────────────────────
+function Show-DownloadProgress {
+    param(
+        [string]$Url,
+        [string]$Destination,
+        [string]$Label
+    )
+
+    Write-Host ""
+    Write-Host "  ${CYAN}[DL]${RESET} ${WHITE}$Label${RESET}"
+    Write-Host "  ${GRAY}$Url${RESET}"
+    Write-Host ""
+
+    try {
+        $webClient = New-Object System.Net.WebClient
+
+        # Регистрируем обработчик события прогресса загрузки
+        $progressEvent = Register-ObjectEvent -InputObject $webClient `
+            -EventName DownloadProgressChanged `
+            -Action {
+                $pct   = $Event.SourceEventArgs.ProgressPercentage
+                $recv  = [Math]::Round($Event.SourceEventArgs.BytesReceived / 1MB, 1)
+                $total = [Math]::Round($Event.SourceEventArgs.TotalBytesToReceive / 1MB, 1)
+                $bar   = "#" * [Math]::Floor($pct / 4)
+                $empty = "-" * (25 - [Math]::Floor($pct / 4))
+                Write-Host -NoNewline "`r  [${bar}${empty}] ${pct}%  (${recv} MB / ${total} MB)  "
+            }
+
+        # Асинхронная загрузка с ожиданием
+        $task = $webClient.DownloadFileTaskAsync($Url, $Destination)
+        while (-not $task.IsCompleted) {
+            Start-Sleep -Milliseconds 200
+        }
+
+        Unregister-Event -SourceIdentifier $progressEvent.Name -ErrorAction SilentlyContinue
+        Remove-Job -Name $progressEvent.Name -ErrorAction SilentlyContinue
+
+        if ($task.IsFaulted) { throw $task.Exception.InnerException }
+
+        Write-Host ""
+        return $true
+
+    } catch {
+        Write-Host ""
+        Write-Host "  ${RED}[ERR]${RESET} Ошибка загрузки: $_"
+
+        # Fallback через Invoke-WebRequest
+        Write-Host "  ${YELLOW}[*]${RESET} Пробуем fallback через Invoke-WebRequest..."
+        try {
+            Invoke-WebRequest -Uri $Url -OutFile $Destination -UseBasicParsing
+            Write-Host "  ${GREEN}[OK]${RESET} Загрузка завершена (fallback)"
+            return $true
+        } catch {
+            Write-Host "  ${RED}[ERR]${RESET} Fallback тоже не сработал: $_"
+            return $false
+        }
+    }
+}
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  БЛОК: HARDCORE MODE — АВТО-РАЗВЁРТЫВАНИЕ СЕРВЕРА
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# ─── ФУНКЦИЯ: Создание структуры папок (идемпотентно) ─────────────────────────
+function Initialize-ServerStructure {
+    $folders = @("mods", "config", "backups", "logs")
+    $created = @()
+
+    foreach ($folder in $folders) {
+        $path = "$SERVER_DIR\$folder"
+        if (-not (Test-Path $path)) {
+            New-Item -Path $path -ItemType Directory -Force | Out-Null
+            $created += $folder
+        }
+    }
+
+    if ($created.Count -gt 0) {
+        Write-Log "DIR" $GREEN "Созданы папки: ${WHITE}$($created -join ', ')${RESET}"
+    } else {
+        Write-Log "DIR" $GREEN "Структура папок в порядке — ${GREEN}ОК${RESET}"
+    }
+}
+
+# ─── ФУНКЦИЯ: Принятие EULA ───────────────────────────────────────────────────
+function Set-EulaAccepted {
+    $eulaPath = "$SERVER_DIR\eula.txt"
+
+    if (Test-Path $eulaPath) {
+        $content = Get-Content $eulaPath -Raw
+        if ($content -match "eula=true") {
+            Write-Log "EULA" $GREEN "eula.txt уже принят — ${GREEN}ОК${RESET}"
+            return
+        }
+    }
+
+    # Создаём eula.txt с принятием лицензии Mojang
+    $eulaContent = @"
+# By changing the setting below to TRUE you are indicating your agreement
+# to the Minecraft End User License Agreement (also called the "EULA").
+# https://account.mojang.com/documents/minecraft_eula
+# Auto-accepted by ARCHITECT server control script
+eula=true
+"@
+    Set-Content -Path $eulaPath -Value $eulaContent -Encoding UTF8
+    Write-Log "EULA" $YELLOW "eula.txt создан и принят автоматически — ${GREEN}ОК${RESET}"
+}
+
+# ─── ФУНКЦИЯ: Управление ZeroTier (запуск сервиса + вывод IP) ─────────────────
+function Initialize-ZeroTier {
+    $ztService = Get-Service -Name "ZeroTierOneService" -ErrorAction SilentlyContinue
+
+    if (-not $ztService) {
+        Write-Log "ZT" $GRAY "ZeroTier не установлен — пропускаю"
+        return
+    }
+
+    # Если сервис остановлен — запускаем его
+    if ($ztService.Status -ne "Running") {
+        Write-Log "ZT" $YELLOW "Сервис остановлен — запускаю..."
+        try {
+            Start-Service -Name "ZeroTierOneService" -ErrorAction Stop
+            Start-Sleep -Seconds 2  # Даём сервису время на инициализацию
+            Write-Log "ZT" $GREEN "Сервис ZeroTier запущен — ${GREEN}ОК${RESET}"
+        } catch {
+            Write-Log "ZT" $RED "Не удалось запустить ZeroTier: $_"
+            return
+        }
+    } else {
+        Write-Log "ZT" $GREEN "Сервис ZeroTier уже запущен — ${GREEN}ОК${RESET}"
+    }
+
+    # Получаем IP-адреса виртуальных адаптеров ZeroTier
+    # Адаптеры называются "ZeroTier One [ID_сети]"
+    $ztAdapters = Get-NetAdapter -ErrorAction SilentlyContinue |
+        Where-Object { $_.InterfaceDescription -like "*ZeroTier*" -and $_.Status -eq "Up" }
+
+    Write-Host ""
+    Write-Host "  ${CYAN}${BOLD}  ╔═══ ZeroTier — СЕТЕВЫЕ АДАПТЕРЫ ════╗${RESET}"
+
+    if ($ztAdapters -and @($ztAdapters).Count -gt 0) {
+        foreach ($adapter in @($ztAdapters)) {
+            $ipInfo = Get-NetIPAddress -InterfaceIndex $adapter.InterfaceIndex `
+                                       -AddressFamily IPv4 `
+                                       -ErrorAction SilentlyContinue
+
+            if ($ipInfo) {
+                $ip = $ipInfo.IPAddress
+                Write-Host "  ${CYAN}${BOLD}  ║${RESET}  Сеть  : ${GRAY}$($adapter.Name)${RESET}"
+                Write-Host "  ${CYAN}${BOLD}  ║${RESET}  ${WHITE}IP    : ${GREEN}${BOLD}$ip${RESET}  ${YELLOW}← этот адрес для друга${RESET}"
+                Write-Host "  ${CYAN}${BOLD}  ║${RESET}  Порт  : ${WHITE}$MC_PORT${RESET}"
+            } else {
+                Write-Host "  ${CYAN}${BOLD}  ║${RESET}  ${YELLOW}$($adapter.Name)${RESET} — IP не назначен"
+                Write-Host "  ${CYAN}${BOLD}  ║${RESET}  ${GRAY}Войди в сеть через ZeroTier GUI${RESET}"
+            }
+        }
+    } else {
+        # Fallback: поиск по имени адаптера через Get-NetIPAddress
+        $allIPs = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object { $_.InterfaceAlias -like "*ZeroTier*" }
+
+        if ($allIPs) {
+            foreach ($ip in @($allIPs)) {
+                Write-Host "  ${CYAN}${BOLD}  ║${RESET}  ${WHITE}IP    : ${GREEN}${BOLD}$($ip.IPAddress)${RESET}  ${YELLOW}← этот адрес для друга${RESET}"
+                Write-Host "  ${CYAN}${BOLD}  ║${RESET}  Порт  : ${WHITE}$MC_PORT${RESET}"
+            }
+        } else {
+            Write-Host "  ${CYAN}${BOLD}  ║${RESET}  ${YELLOW}Нет активных ZeroTier-адаптеров${RESET}"
+            Write-Host "  ${CYAN}${BOLD}  ║${RESET}  ${GRAY}Войди в сеть через ZeroTier GUI и повтори${RESET}"
+        }
+    }
+
+    Write-Host "  ${CYAN}${BOLD}  ╚═════════════════════════════════════╝${RESET}"
+    Write-Host ""
+}
+
+# ─── ФУНКЦИЯ: Авто-установка Forge 1.20.1 ─────────────────────────────────────
+function Install-ForgeServer {
+    Show-Header
+    Write-Host "  ${ORANGE}${BOLD}╔══════════════════════════════════════════════════╗${RESET}"
+    Write-Host "  ${ORANGE}${BOLD}║   HARDCORE MODE: ПЕРВИЧНАЯ УСТАНОВКА FORGE      ║${RESET}"
+    Write-Host "  ${ORANGE}${BOLD}╚══════════════════════════════════════════════════╝${RESET}"
+    Write-Host ""
+    Write-Host "  ${YELLOW}[!]${RESET} Папка ${WHITE}libraries${RESET} не найдена — сервер не установлен."
+    Write-Host "  ${YELLOW}[!]${RESET} Запускаю авто-развёртывание Forge $FORGE_VERSION..."
+    Write-Host ""
+    Write-Host "  ${GRAY}─────────────────────────────────────────────────────────${RESET}"
+    Write-Host ""
+
+    # ── Шаг 1: Проверяем наличие Java ─────────────────────────────────────────
+    Write-Log "JAVA" $CYAN "Проверка Java в PATH..."
+    try {
+        $javaVersion = & java -version 2>&1 | Select-Object -First 1
+        Write-Log "JAVA" $GREEN "$javaVersion — ${GREEN}ОК${RESET}"
+    } catch {
+        Write-Host ""
+        Write-Host "  ${RED}${BOLD}[FATAL]${RESET} Java не найдена в PATH!"
+        Write-Host "  ${GRAY}Установите Java 17+ (https://adoptium.net/) и повторите запуск.${RESET}"
+        Write-Host ""
+        Pause-Message
+        exit 1
+    }
+
+    Write-Host ""
+
+    # ── Шаг 2: Скачиваем установщик Forge ─────────────────────────────────────
+    $installerPath = "$SERVER_DIR\$FORGE_INSTALLER"
+
+    if (Test-Path $installerPath) {
+        Write-Log "DL" $YELLOW "Установщик уже скачан: ${GRAY}$FORGE_INSTALLER${RESET} — пропускаю"
+    } else {
+        $downloaded = Show-DownloadProgress `
+            -Url         $FORGE_URL `
+            -Destination $installerPath `
+            -Label       "Загрузка Forge $FORGE_VERSION installer..."
+
+        if (-not $downloaded -or -not (Test-Path $installerPath)) {
+            Write-Host ""
+            Write-Host "  ${RED}[FATAL]${RESET} Не удалось скачать установщик Forge."
+            Write-Host "  ${GRAY}Скачайте вручную и положите рядом со скриптом:${RESET}"
+            Write-Host "  ${BLUE}$FORGE_URL${RESET}"
+            Write-Host ""
+            Pause-Message
+            exit 1
+        }
+        Write-Log "DL" $GREEN "Сохранён: ${GRAY}$FORGE_INSTALLER${RESET}"
+    }
+
+    Write-Host ""
+
+    # ── Шаг 3: Запускаем установку (синхронно, ждём завершения) ───────────────
+    Write-Log "INSTALL" $CYAN "Запуск: ${GRAY}java -jar $FORGE_INSTALLER --installServer${RESET}"
+    Write-Host ""
+    Write-Host "  ${YELLOW}[!]${RESET} Forge скачивает библиотеки с Maven — займёт 2-5 минут..."
+    Write-Host "  ${GRAY}─────────────────────────────────────────────────────────${RESET}"
+    Write-Host ""
+
+    $installResult = Start-Process -FilePath $JAVA_EXE `
+        -ArgumentList "-jar `"$installerPath`" --installServer" `
+        -WorkingDirectory $SERVER_DIR `
+        -Wait `
+        -PassThru `
+        -NoNewWindow
+
+    Write-Host ""
+    Write-Host "  ${GRAY}─────────────────────────────────────────────────────────${RESET}"
+
+    # ── Шаг 4: Проверяем результат — наличие папки libraries ──────────────────
+    # Forge-инсталлер иногда возвращает ненулевой код даже при успехе,
+    # поэтому финальный индикатор — существование папки libraries
+    if (Test-Path "$SERVER_DIR\libraries") {
+        Write-Log "INSTALL" $GREEN "${GREEN}${BOLD}Forge $FORGE_VERSION успешно установлен!${RESET}"
+    } else {
+        Write-Host ""
+        Write-Host "  ${RED}[FATAL]${RESET} Установка не удалась (код: $($installResult.ExitCode))."
+        Write-Host "  ${GRAY}Папка libraries не создана. Попробуйте запустить вручную:${RESET}"
+        Write-Host "  ${WHITE}java -jar $FORGE_INSTALLER --installServer${RESET}"
+        Write-Host ""
+        Pause-Message
+        exit 1
+    }
+
+    # ── Шаг 5: Удаляем инсталлятор — он больше не нужен ──────────────────────
+    Write-Host ""
+    Write-Log "CLEAN" $CYAN "Удаляю установщик (освобождаю место)..."
+    try {
+        Remove-Item -Path $installerPath -Force
+        Write-Log "CLEAN" $GREEN "${GRAY}$FORGE_INSTALLER${RESET} удалён — ${GREEN}ОК${RESET}"
+    } catch {
+        Write-Log "CLEAN" $YELLOW "Не удалось удалить установщик: $_ (удали вручную)"
+    }
+
+    # Удаляем .log файлы, которые создаёт инсталлятор в корне
+    Get-ChildItem -Path $SERVER_DIR -Filter "forge-*.log" -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+
+    Write-Host ""
+    Write-Host "  ${GREEN}${BOLD}[✓] Forge $FORGE_VERSION развёрнут и готов!${RESET}"
+    Write-Host ""
+    Start-Sleep -Seconds 2
+}
+
+# ─── ФУНКЦИЯ: Мастер первичной инициализации (Gate перед меню) ────────────────
+function Invoke-FirstRunSetup {
+    # Папка libraries = маркер установленного сервера
+    if (Test-Path "$SERVER_DIR\libraries") {
+        return  # Сервер установлен — сразу в меню
+    }
+
+    # Сервер не установлен — полное развёртывание
+    Install-ForgeServer
+
+    # После установки — финальная настройка
+    Show-Header
+    Write-Host "  ${GREEN}${BOLD}[ POST-INSTALL: ФИНАЛЬНАЯ НАСТРОЙКА ]${RESET}"
+    Write-Host ""
+
+    Initialize-ServerStructure
+    Set-EulaAccepted
+    Initialize-ZeroTier
+
+    Write-Host ""
+    Write-Host "  ${GREEN}${BOLD}[✓] Всё готово. Сервер можно запускать!${RESET}"
+    Write-Host ""
+    Start-Sleep -Seconds 2
+}
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  БЛОК: ОСНОВНАЯ ЛОГИКА УПРАВЛЕНИЯ СЕРВЕРОМ
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# ─── ФУНКЦИЯ: Статус сервера (ищем java.exe из нашей папки) ───────────────────
+function Get-ServerStatus {
+    $javaProcs = Get-WmiObject Win32_Process -Filter "Name='java.exe'" -ErrorAction SilentlyContinue
+    foreach ($proc in $javaProcs) {
+        $cmdLine = $proc.CommandLine
+        if ($cmdLine -and $cmdLine -like "*$SERVER_DIR*") {
+            return @{ Running = $true; PID = $proc.ProcessId }
+        }
+    }
+    return @{ Running = $false; PID = $null }
+}
+
+# ─── ФУНКЦИЯ: Отображение статуса + меню ──────────────────────────────────────
+function Show-Menu {
+    param([hashtable]$Status)
+
+    if ($Status.Running) {
+        $statusText  = "${GREEN}${BOLD}● ЗАПУЩЕН${RESET}"
+        $statusExtra = "${GRAY}PID: $($Status.PID)${RESET}"
+    } else {
+        $statusText  = "${RED}${BOLD}○ ОСТАНОВЛЕН${RESET}"
+        $statusExtra = "${GRAY}java.exe не обнаружен в папке сервера${RESET}"
+    }
+
+    Write-Host "  ${BOLD}${WHITE}СТАТУС СЕРВЕРА:${RESET}  $statusText  $statusExtra"
+    Write-Host ""
+    Write-Host "  ${GRAY}─────────────────────────────────────────────────────────${RESET}"
+    Write-Host "  ${YELLOW}${BOLD}  1.${RESET}  ${WHITE}Старт сервера${RESET}"
+    Write-Host "  ${BLUE}${BOLD}  2.${RESET}  ${WHITE}Бэкап мира в ZIP${RESET}"
+    Write-Host "  ${PURPLE}${BOLD}  3.${RESET}  ${WHITE}Очистка логов${RESET}"
+    Write-Host "  ${RED}${BOLD}  4.${RESET}  ${WHITE}Выход${RESET}"
+    Write-Host "  ${GRAY}─────────────────────────────────────────────────────────${RESET}"
+    Write-Host ""
+}
+
+# ─── ФУНКЦИЯ: Настройка брандмауэра ───────────────────────────────────────────
+function Set-FirewallRule {
+    Write-Log "FW" $CYAN "Проверка правила брандмауэра для порта $MC_PORT..."
+
+    $existing = Get-NetFirewallRule -DisplayName $FIREWALL_RULE -ErrorAction SilentlyContinue
+
+    if (-not $existing) {
+        New-NetFirewallRule -DisplayName $FIREWALL_RULE `
+            -Direction Inbound -Protocol TCP -LocalPort $MC_PORT `
+            -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
+
+        New-NetFirewallRule -DisplayName "$FIREWALL_RULE (UDP)" `
+            -Direction Inbound -Protocol UDP -LocalPort $MC_PORT `
+            -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
+
+        Write-Log "FW" $GREEN "Правила TCP/UDP для порта $MC_PORT — ${GREEN}создано${RESET}"
+    } else {
+        Write-Log "FW" $GREEN "Правило уже существует — ${GREEN}ОК${RESET}"
+    }
+}
+
+# ─── ФУНКЦИЯ: Поиск аргументов запуска Forge ──────────────────────────────────
+function Get-ForgeStartArgs {
+    # Пробуем win_args.txt (современный способ запуска Forge)
+    $winArgsPath = Get-ChildItem `
+        -Path "$SERVER_DIR\libraries\net\minecraftforge\forge\1.20.1-*\win_args.txt" `
+        -ErrorAction SilentlyContinue | Select-Object -First 1
+
+    if ($winArgsPath) {
+        Write-Log "FORGE" $GREEN "Найден win_args.txt: ${GRAY}$($winArgsPath.FullName)${RESET}"
+        $rawArgs   = Get-Content $winArgsPath.FullName -Raw
+        $forgeArgs = $rawArgs -replace "`r`n", " " -replace "`n", " " -replace "\s+", " "
+        return @{ Mode = "args_file"; Args = $forgeArgs.Trim(); Path = $winArgsPath.FullName }
+    }
+
+    # Fallback: ищем forge-*-server.jar
+    $forgeJar = Get-ChildItem -Path $SERVER_DIR -Filter "forge-*server*.jar" -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+    if (-not $forgeJar) {
+        $forgeJar = Get-ChildItem -Path $SERVER_DIR -Filter "forge-*.jar" -ErrorAction SilentlyContinue |
+                    Select-Object -First 1
+    }
+
+    if ($forgeJar) {
+        Write-Log "FORGE" $YELLOW "win_args.txt не найден, использую JAR: ${GRAY}$($forgeJar.Name)${RESET}"
+        return @{ Mode = "jar"; Args = "-jar `"$($forgeJar.FullName)`" nogui"; Path = $forgeJar.FullName }
+    }
+
+    return $null
+}
+
+# ─── ФУНКЦИЯ: ЗАПУСК СЕРВЕРА ──────────────────────────────────────────────────
+function Start-MinecraftServer {
+    Show-Header
+    Write-Host "  ${CYAN}${BOLD}[ ИНИЦИАЛИЗАЦИЯ ЗАПУСКА ]${RESET}"
+    Write-Host ""
+
+    # 1. Защита от двойного запуска — проверяем процесс java в нашей папке
+    $status = Get-ServerStatus
+    if ($status.Running) {
+        Write-Host "  ${RED}[!]${RESET} Сервер уже запущен (PID: $($status.PID))."
+        Write-Host "      Повторный запуск заблокирован во избежание повреждения мира."
+        Write-Host ""
+        Pause-Message
+        return
+    }
+
+    # 2. Принятие EULA (на случай если файл удалили)
+    Set-EulaAccepted
+
+    # 3. Брандмауэр
+    Set-FirewallRule
+
+    # 4. ZeroTier — запускаем сервис, выводим IP для друга
+    Initialize-ZeroTier
+
+    # 5. Находим аргументы Forge
+    $forgeInfo = Get-ForgeStartArgs
+    if (-not $forgeInfo) {
+        Write-Host "  ${RED}[ERR]${RESET} Forge JAR или win_args.txt не найдены."
+        Write-Host "        Запустите скрипт заново — будет предложена авто-установка."
+        Write-Host ""
+        Pause-Message
+        return
+    }
+
+    # 6. Формируем строку запуска с Aikar's flags + 10GB heap
+    $memFlags = "-Xmx${RAM_GB}G -Xms${RAM_GB}G"
+
+    if ($forgeInfo.Mode -eq "args_file") {
+        # Современный режим: java <mem> <aikar> @win_args.txt nogui
+        $javaCmd = "$JAVA_EXE $memFlags $AIKAR_FLAGS `"@$($forgeInfo.Path)`" nogui"
+    } else {
+        # Fallback: java <mem> <aikar> -jar forge.jar nogui
+        $javaCmd = "$JAVA_EXE $memFlags $AIKAR_FLAGS $($forgeInfo.Args)"
+    }
+
+    $previewLen = [Math]::Min(90, $javaCmd.Length)
+    Write-Log "CMD" $GRAY "$($javaCmd.Substring(0, $previewLen))..."
+    Write-Host ""
+    Write-Log "*" $YELLOW "Запуск в отдельном окне с HIGH PRIORITY (i7-12700 приоритет)..."
+    Write-Host ""
+
+    # 7. Запускаем java в новом окне с HIGH PRIORITY через cmd /C start /HIGH
+    $startScript = @"
+Set-Location '$SERVER_DIR'
+cmd /C start "Minecraft Forge 1.20.1" /HIGH /WAIT $javaCmd
+"@
+    $encodedCmd = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($startScript))
+    Start-Process powershell -ArgumentList "-NoProfile -EncodedCommand $encodedCmd" -WindowStyle Normal
+
+    Write-Log "OK" $GREEN "Процесс запуска инициирован. Проверьте окно сервера."
+    Write-Host ""
+    Pause-Message
+}
+
+# ─── ФУНКЦИЯ: БЭКАП МИРА В ZIP ────────────────────────────────────────────────
+function Backup-World {
+    Show-Header
+    Write-Host "  ${BLUE}${BOLD}[ РЕЗЕРВНОЕ КОПИРОВАНИЕ МИРА ]${RESET}"
+    Write-Host ""
+
+    $worldFolders = @("world", "world_nether", "world_the_end") |
+        Where-Object { Test-Path "$SERVER_DIR\$_" }
+
+    if ($worldFolders.Count -eq 0) {
+        Write-Host "  ${RED}[ERR]${RESET} Папки мира не найдены (world, world_nether, world_the_end)."
+        Pause-Message
+        return
+    }
+
+    if (-not (Test-Path $BACKUP_DIR)) {
+        New-Item -Path $BACKUP_DIR -ItemType Directory | Out-Null
+    }
+
+    $timestamp = Get-Date -Format "yyyy-MM-dd_HH-mm-ss"
+    $zipName   = "backup_$timestamp.zip"
+    $zipPath   = "$BACKUP_DIR\$zipName"
+
+    Write-Host "  ${CYAN}[*]${RESET} Архивируем: $($worldFolders -join ', ')"
+    Write-Host "  ${CYAN}[*]${RESET} Назначение: ${GRAY}$zipPath${RESET}"
+    Write-Host ""
+
+    try {
+        $tempList = [System.Collections.Generic.List[string]]::new()
+        foreach ($folder in $worldFolders) {
+            Get-ChildItem -Path "$SERVER_DIR\$folder" -Recurse -File |
+                ForEach-Object { $tempList.Add($_.FullName) }
+        }
+
+        Write-Host "  ${YELLOW}[*]${RESET} Файлов для архивации: $($tempList.Count)..."
+
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = [System.IO.Compression.ZipFile]::Open($zipPath, 'Create')
+        foreach ($file in $tempList) {
+            $entryName = $file.Substring($SERVER_DIR.Length + 1)  # Относительный путь внутри архива
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $archive, $file, $entryName, 'Optimal') | Out-Null
+        }
+        $archive.Dispose()
+
+        $zipSize = "{0:N1} MB" -f ((Get-Item $zipPath).Length / 1MB)
+        Write-Host "  ${GREEN}[OK]${RESET} Бэкап создан: ${WHITE}$zipName${RESET} (${GREEN}$zipSize${RESET})"
+    } catch {
+        Write-Host "  ${RED}[ERR]${RESET} Ошибка при создании архива: $_"
+    }
+
+    Write-Host ""
+    Pause-Message
+}
+
+# ─── ФУНКЦИЯ: ОЧИСТКА ЛОГОВ ───────────────────────────────────────────────────
+function Clear-ServerLogs {
+    Show-Header
+    Write-Host "  ${PURPLE}${BOLD}[ ОЧИСТКА ЛОГОВ ]${RESET}"
+    Write-Host ""
+
+    if (-not (Test-Path $LOG_DIR)) {
+        Write-Host "  ${YELLOW}[!]${RESET} Папка логов не найдена: $LOG_DIR"
+        Pause-Message
+        return
+    }
+
+    $logFiles  = Get-ChildItem -Path $LOG_DIR -File -Include "*.log", "*.log.gz", "*.txt" -Recurse
+    $totalSize = ($logFiles | Measure-Object -Property Length -Sum).Sum
+    $sizeMB    = "{0:N2} MB" -f ($totalSize / 1MB)
+
+    Write-Host "  ${CYAN}[*]${RESET} Найдено файлов: ${WHITE}$($logFiles.Count)${RESET} | Размер: ${WHITE}$sizeMB${RESET}"
+    Write-Host ""
+    Write-Host "  ${YELLOW}[?]${RESET} Удалить все логи? (Кроме latest.log) [y/N]: " -NoNewline
+    $confirm = Read-Host
+
+    if ($confirm -match '^[yYдД]') {
+        $deleted = 0
+        foreach ($file in $logFiles) {
+            if ($file.Name -ne "latest.log") {
+                try {
+                    Remove-Item $file.FullName -Force
+                    $deleted++
+                } catch {
+                    Write-Host "  ${RED}[!]${RESET} Не удалось удалить: $($file.Name)"
+                }
+            }
+        }
+        Write-Host "  ${GREEN}[OK]${RESET} Удалено файлов: $deleted. latest.log сохранён."
+    } else {
+        Write-Host "  ${GRAY}[--]${RESET} Отменено."
+    }
+
+    Write-Host ""
+    Pause-Message
+}
+
+# ─── ФУНКЦИЯ: Пауза с подсказкой ──────────────────────────────────────────────
+function Pause-Message {
+    Write-Host "  ${GRAY}Нажмите Enter для возврата в меню...${RESET}" -NoNewline
+    Read-Host | Out-Null
+}
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  ТОЧКА ВХОДА
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# Включаем ANSI-цвета в консоли Windows
+Enable-AnsiConsole
+
+# Проверяем и запрашиваем права администратора (UAC)
+Assert-AdminPrivileges
+
+# ── HARDCORE MODE: Предстартовая инициализация ─────────────────────────────────
+#
+# Порядок выполнения:
+#   1. Initialize-ServerStructure — создаём mods/, config/, backups/, logs/ если нет
+#   2. Invoke-FirstRunSetup       — если нет libraries/ → авто-установка Forge
+#                                   (внутри: Install-ForgeServer → Set-EulaAccepted
+#                                            → Initialize-ZeroTier)
+#   Если сервер уже установлен — оба вызова отрабатывают мгновенно (< 100мс)
+#
+Show-Header
+Write-Host "  ${GRAY}Проверка состояния сервера...${RESET}"
+Start-Sleep -Milliseconds 400
+
+Initialize-ServerStructure
+Invoke-FirstRunSetup
+
+# ── ГЛАВНЫЙ ЦИКЛ МЕНЮ ─────────────────────────────────────────────────────────
+while ($true) {
+    Show-Header
+
+    $status = Get-ServerStatus
+    Show-Menu -Status $status
+
+    Write-Host "  ${BOLD}Выберите действие [1-4]:${RESET} " -NoNewline
+    $choice = Read-Host
+
+    switch ($choice) {
+        "1" { Start-MinecraftServer }
+        "2" { Backup-World }
+        "3" { Clear-ServerLogs }
+        "4" {
+            Show-Header
+            Write-Host "  ${CYAN}[ ARCHITECT DISCONNECTED ]${RESET}"
+            Write-Host "  ${GRAY}Сессия завершена.${RESET}"
+            Write-Host ""
+            Start-Sleep -Seconds 1
+            exit
+        }
+        default {
+            Write-Host "  ${RED}[!]${RESET} Неверный ввод. Используйте 1-4."
+            Start-Sleep -Seconds 1
+        }
+    }
+}
